@@ -4,7 +4,13 @@ import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -106,12 +112,16 @@ async def manager_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"Ссылка: https://t.me/{manager}\n"
             "Или оформите заявку через «Оформить заказ»."
         )
-    else:
-        text = (
-            "Контакт менеджера пока не настроен. "
-            "Оформите заявку через «Оформить заказ» — мы свяжемся с вами."
+        keyboard = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("Написать менеджеру", url=f"https://t.me/{manager}")]]
         )
-    await update.message.reply_text(text, reply_markup=MAIN_MENU)
+        await update.message.reply_text(text, reply_markup=keyboard)
+        await update.message.reply_text("Меню:", reply_markup=MAIN_MENU)
+    else:
+        await update.message.reply_text(
+            "Контакт менеджера пока не настроен. Оформите заявку через «Оформить заказ».",
+            reply_markup=MAIN_MENU,
+        )
 
 
 async def my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -186,6 +196,7 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     contact = update.message.text.strip()
     user = update.effective_user
     data = context.user_data
+    photo_path = data.get("photo_path")
 
     with sqlite3.connect(DB_PATH) as conn:
         cur = conn.execute(
@@ -199,29 +210,51 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
                 data["service"],
                 data["title"],
                 data["desc"],
-                data.get("photo_path"),
+                photo_path,
                 contact,
             ),
         )
         order_id = cur.lastrowid
         conn.commit()
 
-    await update.message.reply_text(
-        f"Заявка #{order_id} принята! Статус: Новый.",
-        reply_markup=MAIN_MENU,
+    payment_url = os.getenv("PAYMENT_URL", "").strip()
+    manager = os.getenv("MANAGER_USERNAME", "").strip().lstrip("@")
+    buttons = []
+    if payment_url.startswith(("http://", "https://")):
+        buttons.append([InlineKeyboardButton("Перейти к оплате", url=payment_url)])
+    if manager:
+        buttons.append([InlineKeyboardButton("Уточнить у менеджера", url=f"https://t.me/{manager}")])
+
+    client_text = f"Заявка #{order_id} принята! Статус: Новый."
+    if not payment_url:
+        client_text += "\nСсылка на оплату появится после согласования деталей с менеджером."
+
+    if buttons:
+        await update.message.reply_text(client_text, reply_markup=InlineKeyboardMarkup(buttons))
+    await update.message.reply_text("Главное меню:", reply_markup=MAIN_MENU)
+
+    username_line = f"@{user.username}" if user.username else "нет username"
+    link_line = f"https://t.me/{user.username}" if user.username else f"tg://user?id={user.id}"
+    admin_text = (
+        f"Новая заявка #{order_id}\n"
+        f"Услуга: {data['service']}\n"
+        f"Товар: {data['title']}\n"
+        f"Описание: {data['desc']}\n"
+        f"Контакт: {contact}\n"
+        f"ID клиента: {user.id}\n"
+        f"Аккаунт: {username_line} ({link_line})"
     )
 
     for admin_id in get_admin_ids():
         try:
-            await context.bot.send_message(
-                chat_id=admin_id,
-                text=(
-                    f"Новая заявка #{order_id}\n"
-                    f"Услуга: {data['service']}\n"
-                    f"Товар: {data['title']}\n"
-                    f"Контакт: {contact}"
-                ),
-            )
+            await context.bot.send_message(chat_id=admin_id, text=admin_text)
+            if photo_path and Path(photo_path).exists():
+                with open(photo_path, "rb") as f:
+                    await context.bot.send_photo(
+                        chat_id=admin_id,
+                        photo=f,
+                        caption=f"Фото к заявке #{order_id}",
+                    )
         except Exception:
             pass
 
@@ -278,6 +311,56 @@ async def set_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text(f"Заказ #{order_id} → {new_status}")
 
 
+async def deliver_order(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id not in get_admin_ids():
+        return
+    args = context.args
+    if not args or not args[0].isdigit():
+        await update.message.reply_text(
+            "Отправьте фото или файл с подписью: /deliver <id_заказа> [комментарий]"
+        )
+        return
+
+    order_id = int(args[0])
+    note = " ".join(args[1:]).strip()
+
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT user_id, title FROM orders WHERE id = ?",
+            (order_id,),
+        ).fetchone()
+        if not row:
+            await update.message.reply_text("Заказ не найден.")
+            return
+        client_id, title = row
+        conn.execute("UPDATE orders SET status = 'Готов' WHERE id = ?", (order_id,))
+        conn.commit()
+
+    caption = f"Готовый вариант по заказу #{order_id} ({title})."
+    if note:
+        caption += f"\n{note}"
+
+    msg = update.message
+    try:
+        if msg.photo:
+            await context.bot.send_photo(
+                chat_id=client_id,
+                photo=msg.photo[-1].file_id,
+                caption=caption,
+            )
+        elif msg.document:
+            await context.bot.send_document(
+                chat_id=client_id,
+                document=msg.document.file_id,
+                caption=caption,
+            )
+        else:
+            await context.bot.send_message(chat_id=client_id, text=caption)
+        await update.message.reply_text(f"Материал по заказу #{order_id} отправлен клиенту, статус: Готов.")
+    except Exception as exc:
+        await update.message.reply_text(f"Не удалось отправить клиенту: {exc}")
+
+
 def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -314,6 +397,9 @@ def main() -> None:
     app.add_handler(CommandHandler("orders", all_orders))
     app.add_handler(CommandHandler("admin_orders", admin_orders))
     app.add_handler(CommandHandler("status", set_status))
+    app.add_handler(CommandHandler("deliver", deliver_order))
+    app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/deliver\b"), deliver_order))
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/deliver\b"), deliver_order))
     app.add_handler(conv)
     app.add_handler(MessageHandler(filters.Regex("^Каталог услуг$"), catalog))
     app.add_handler(MessageHandler(filters.Regex("^Мои заказы$"), my_orders))
