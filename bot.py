@@ -2,10 +2,12 @@ import asyncio
 import logging
 import os
 import sqlite3
+import sys
 import uuid
 from contextlib import contextmanager
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramConflictError
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -20,14 +22,31 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("smart_visual_bot")
 
-BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
-ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"].strip())
-DB_PATH = os.getenv("DB_PATH", "orders.db")
+DB_PATH = os.getenv("DB_PATH", "orders.db").strip() or "orders.db"
 
 router = Router()
+
+
+def load_config() -> tuple[str, int]:
+    token = (os.getenv("BOT_TOKEN") or "").strip()
+    if not token or ":" not in token:
+        logger.error("BOT_TOKEN не задан или имеет неверный формат.")
+        sys.exit(1)
+
+    raw_admin_id = (os.getenv("ADMIN_CHAT_ID") or "").strip()
+    try:
+        admin_chat_id = int(raw_admin_id)
+    except ValueError:
+        logger.error("ADMIN_CHAT_ID должен быть целым числом, получено: %r", raw_admin_id)
+        sys.exit(1)
+
+    return token, admin_chat_id
 
 
 class OrderStates(StatesGroup):
@@ -188,7 +207,7 @@ async def order_photo_invalid(message: Message) -> None:
     await message.answer("Пришли картинку или нажми «Без фото».")
 
 
-async def send_order_to_admin(bot: Bot, order: dict) -> None:
+async def send_order_to_admin(bot: Bot, admin_chat_id: int, order: dict) -> None:
     username = f"@{order['username']}" if order.get("username") else "—"
     text = (
         f"Заявка #{order['order_id']}\n"
@@ -202,14 +221,14 @@ async def send_order_to_admin(bot: Bot, order: dict) -> None:
 
     if order.get("photo_file_id"):
         await bot.send_photo(
-            chat_id=ADMIN_CHAT_ID,
+            chat_id=admin_chat_id,
             photo=order["photo_file_id"],
             caption=text[:1024],
             reply_markup=kb,
         )
     else:
         await bot.send_message(
-            chat_id=ADMIN_CHAT_ID,
+            chat_id=admin_chat_id,
             text=text,
             reply_markup=kb,
         )
@@ -222,6 +241,7 @@ async def order_contact(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer("Контакт не может быть пустым.")
         return
 
+    admin_chat_id = int(os.environ["ADMIN_CHAT_ID"].strip())
     data = await state.get_data()
     order_id = uuid.uuid4().hex[:8]
     order = {
@@ -254,7 +274,7 @@ async def order_contact(message: Message, state: FSMContext, bot: Bot) -> None:
             ),
         )
 
-    await send_order_to_admin(bot, order)
+    await send_order_to_admin(bot, admin_chat_id, order)
     await state.clear()
     await message.answer(
         f"Заявка #{order_id} принята. Скоро свяжемся.",
@@ -264,7 +284,8 @@ async def order_contact(message: Message, state: FSMContext, bot: Bot) -> None:
 
 @router.callback_query(F.data.startswith(("order_ok:", "order_no:")))
 async def admin_order_decision(callback: CallbackQuery, bot: Bot) -> None:
-    if callback.message and callback.message.chat.id != ADMIN_CHAT_ID:
+    admin_chat_id = int(os.environ["ADMIN_CHAT_ID"].strip())
+    if callback.message and callback.message.chat.id != admin_chat_id:
         await callback.answer("Нет прав", show_alert=True)
         return
 
@@ -312,13 +333,26 @@ async def admin_order_decision(callback: CallbackQuery, bot: Bot) -> None:
 
 
 async def main() -> None:
+    token, _ = load_config()
     init_db()
-    bot = Bot(token=BOT_TOKEN)
+
+    bot = Bot(token=token)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+
+    while True:
+        try:
+            logger.info("Запуск polling...")
+            await dp.start_polling(bot)
+            break
+        except TelegramConflictError:
+            logger.warning("Конфликт polling (другой экземпляр ещё закрывается). Повтор через 5 сек...")
+            await asyncio.sleep(5)
+        except Exception:
+            logger.exception("Неожиданная ошибка polling. Повтор через 5 сек...")
+            await asyncio.sleep(5)
 
 
 if __name__ == "__main__":
