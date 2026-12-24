@@ -99,10 +99,19 @@ async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def manager_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "Для связи с менеджером напишите в личку или оформите заявку через «Оформить заказ».",
-        reply_markup=MAIN_MENU,
-    )
+    manager = os.getenv("MANAGER_USERNAME", "").strip().lstrip("@")
+    if manager:
+        text = (
+            f"Напишите менеджеру в личку: @{manager}\n"
+            f"Ссылка: https://t.me/{manager}\n"
+            "Или оформите заявку через «Оформить заказ»."
+        )
+    else:
+        text = (
+            "Контакт менеджера пока не настроен. "
+            "Оформите заявку через «Оформить заказ» — мы свяжемся с вами."
+        )
+    await update.message.reply_text(text, reply_markup=MAIN_MENU)
 
 
 async def my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
