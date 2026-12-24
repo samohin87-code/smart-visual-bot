@@ -1,4 +1,5 @@
-import os
+import os 
+import asyncio
 import sqlite3
 from pathlib import Path
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
