@@ -1,6 +1,8 @@
-import os 
 import asyncio
+import os
 import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import (
@@ -63,6 +65,22 @@ def init_db() -> None:
             """
         )
         conn.commit()
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, format: str, *args) -> None:
+        pass
+
+
+def start_health_server() -> None:
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -250,6 +268,8 @@ def main() -> None:
         raise RuntimeError("Не задана переменная окружения TELEGRAM_BOT_TOKEN")
 
     init_db()
+    start_health_server()
+
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
