@@ -1,0 +1,280 @@
+import os
+import sqlite3
+from pathlib import Path
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ConversationHandler,
+    ContextTypes,
+    filters,
+)
+
+DB_PATH = Path("orders.db")
+UPLOADS_DIR = Path("uploads")
+UPLOADS_DIR.mkdir(exist_ok=True)
+
+SERVICES = {
+    "Авито — 990 ₽": 990,
+    "Карточка Ozon/WB — 1 490 ₽": 1490,
+    "Полный комплект — 2 990 ₽": 2990,
+}
+
+STATUSES = ["Новый", "В работе", "Готов", "Завершён"]
+
+SERVICE, TITLE, DESC, PHOTO, CONTACT = range(5)
+
+MAIN_MENU = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton("Каталог услуг"), KeyboardButton("Оформить заказ")],
+        [KeyboardButton("Мои заказы"), KeyboardButton("Связаться с менеджером")],
+    ],
+    resize_keyboard=True,
+)
+
+
+def get_admin_ids() -> set[int]:
+    raw = os.getenv("ADMIN_IDS", "")
+    ids = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.add(int(part))
+    return ids
+
+
+def init_db() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                service TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                photo_path TEXT,
+                contact TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Новый'
+            )
+            """
+        )
+        conn.commit()
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Привет! Это SMART VISUAL — оформление карточек и рекламных картинок для Авито, Ozon и WB.\n"
+        "Выберите раздел в меню ниже:",
+        reply_markup=MAIN_MENU,
+    )
+
+
+async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lines = ["Стартовые пакеты:"]
+    for name, price in SERVICES.items():
+        lines.append(f"• {name} (от {price} ₽)")
+    await update.message.reply_text("\n".join(lines), reply_markup=MAIN_MENU)
+
+
+async def manager_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Для связи с менеджером напишите в личку или оформите заявку через «Оформить заказ».",
+        reply_markup=MAIN_MENU,
+    )
+
+
+async def my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, service, title, status FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+            (user_id,),
+        ).fetchall()
+
+    if not rows:
+        await update.message.reply_text("У вас пока нет заказов.", reply_markup=MAIN_MENU)
+        return
+
+    text = "\n".join(f"#{r[0]} — {r[1]} | {r[2]} | Статус: {r[3]}" for r in rows)
+    await update.message.reply_text(text, reply_markup=MAIN_MENU)
+
+
+async def order_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    keyboard = [[KeyboardButton(name)] for name in SERVICES]
+    keyboard.append([KeyboardButton("Отмена")])
+    await update.message.reply_text(
+        "Выберите услугу:",
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, one_time_keyboard=True),
+    )
+    return SERVICE
+
+
+async def order_service(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    choice = update.message.text.strip()
+    if choice == "Отмена":
+        await update.message.reply_text("Оформление отменено.", reply_markup=MAIN_MENU)
+        return ConversationHandler.END
+    if choice not in SERVICES:
+        await update.message.reply_text("Выберите услугу из списка кнопок.")
+        return SERVICE
+
+    context.user_data["service"] = choice
+    await update.message.reply_text("Введите название товара:")
+    return TITLE
+
+
+async def order_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["title"] = update.message.text.strip()
+    await update.message.reply_text("Опишите товар, характеристики и пожелания к стилю:")
+    return DESC
+
+
+async def order_desc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data["desc"] = update.message.text.strip()
+    await update.message.reply_text("Отправьте фото товара (или напишите «Пропустить»):")
+    return PHOTO
+
+
+async def order_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    photo_path = None
+    if update.message.photo:
+        photo = update.message.photo[-1]
+        tg_file = await photo.get_file()
+        photo_path = str(UPLOADS_DIR / f"{update.effective_user.id}_{photo.file_unique_id}.jpg")
+        await tg_file.download_to_drive(photo_path)
+    elif (update.message.text or "").strip().lower() != "пропустить":
+        await update.message.reply_text("Пришлите фото или напишите «Пропустить».")
+        return PHOTO
+
+    context.user_data["photo_path"] = photo_path
+    await update.message.reply_text("Оставьте контакт для связи (@username или телефон):")
+    return CONTACT
+
+
+async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    contact = update.message.text.strip()
+    user = update.effective_user
+    data = context.user_data
+
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO orders (user_id, username, service, title, description, photo_path, contact, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'Новый')
+            """,
+            (
+                user.id,
+                user.username or "",
+                data["service"],
+                data["title"],
+                data["desc"],
+                data.get("photo_path"),
+                contact,
+            ),
+        )
+        order_id = cur.lastrowid
+        conn.commit()
+
+    await update.message.reply_text(
+        f"Заявка #{order_id} принята! Статус: Новый.",
+        reply_markup=MAIN_MENU,
+    )
+
+    for admin_id in get_admin_ids():
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=(
+                    f"Новая заявка #{order_id}\n"
+                    f"Услуга: {data['service']}\n"
+                    f"Товар: {data['title']}\n"
+                    f"Контакт: {contact}"
+                ),
+            )
+        except Exception:
+            pass
+
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await update.message.reply_text("Действие отменено.", reply_markup=MAIN_MENU)
+    return ConversationHandler.END
+
+
+async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id not in get_admin_ids():
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, service, title, contact, status FROM orders ORDER BY id DESC LIMIT 15"
+        ).fetchall()
+    if not rows:
+        await update.message.reply_text("Заявок пока нет.")
+        return
+    text = "\n".join(f"#{r[0]} [{r[4]}] {r[1]} — {r[2]} ({r[3]})" for r in rows)
+    await update.message.reply_text(text)
+
+
+async def set_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id not in get_admin_ids():
+        return
+    args = context.args
+    if len(args) < 2 or not args[0].isdigit():
+        await update.message.reply_text("Формат: /status <id> <Новый|В работе|Готов|Завершён>")
+        return
+    order_id = int(args[0])
+    new_status = " ".join(args[1:])
+    if new_status not in STATUSES:
+        await update.message.reply_text(f"Допустимые статусы: {', '.join(STATUSES)}")
+        return
+
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("UPDATE orders SET status = ? WHERE id = ?", (new_status, order_id))
+        conn.commit()
+    if cur.rowcount == 0:
+        await update.message.reply_text("Заказ не найден.")
+    else:
+        await update.message.reply_text(f"Заказ #{order_id} → {new_status}")
+
+
+def main() -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("Не задана переменная окружения TELEGRAM_BOT_TOKEN")
+
+    init_db()
+    app = Application.builder().token(token).build()
+
+    conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^Оформить заказ$"), order_start)],
+        states={
+            SERVICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_service)],
+            TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_title)],
+            DESC: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_desc)],
+            PHOTO: [
+                MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), order_photo)
+            ],
+            CONTACT: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_contact)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("orders", admin_orders))
+    app.add_handler(CommandHandler("status", set_status))
+    app.add_handler(conv)
+    app.add_handler(MessageHandler(filters.Regex("^Каталог услуг$"), catalog))
+    app.add_handler(MessageHandler(filters.Regex("^Мои заказы$"), my_orders))
+    app.add_handler(MessageHandler(filters.Regex("^Связаться с менеджером$"), manager_contact))
+
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
