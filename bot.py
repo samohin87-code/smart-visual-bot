@@ -249,6 +249,9 @@ def main() -> None:
         raise RuntimeError("Не задана переменная окружения TELEGRAM_BOT_TOKEN")
 
     init_db()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     app = Application.builder().token(token).build()
 
     conv = ConversationHandler(
