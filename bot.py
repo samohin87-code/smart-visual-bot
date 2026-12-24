@@ -4,13 +4,13 @@ import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CommandHandler,
-    MessageHandler,
-    ConversationHandler,
     ContextTypes,
+    ConversationHandler,
+    MessageHandler,
     filters,
 )
 
@@ -240,6 +240,13 @@ async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(text)
 
 
+async def all_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id in get_admin_ids():
+        await admin_orders(update, context)
+    else:
+        await my_orders(update, context)
+
+
 async def set_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id not in get_admin_ids():
         return
@@ -276,7 +283,10 @@ def main() -> None:
     app = Application.builder().token(token).build()
 
     conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^Оформить заказ$"), order_start)],
+        entry_points=[
+            MessageHandler(filters.Regex("^Оформить заказ$"), order_start),
+            CommandHandler("order", order_start),
+        ],
         states={
             SERVICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_service)],
             TITLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_title)],
@@ -290,14 +300,17 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("orders", admin_orders))
+    app.add_handler(CommandHandler("catalog", catalog))
+    app.add_handler(CommandHandler("manager", manager_contact))
+    app.add_handler(CommandHandler("orders", all_orders))
+    app.add_handler(CommandHandler("admin_orders", admin_orders))
     app.add_handler(CommandHandler("status", set_status))
     app.add_handler(conv)
     app.add_handler(MessageHandler(filters.Regex("^Каталог услуг$"), catalog))
     app.add_handler(MessageHandler(filters.Regex("^Мои заказы$"), my_orders))
     app.add_handler(MessageHandler(filters.Regex("^Связаться с менеджером$"), manager_contact))
 
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
