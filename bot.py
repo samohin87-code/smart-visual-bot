@@ -7,6 +7,7 @@ import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -67,6 +68,45 @@ def get_manager_contact() -> str:
     return "@Samohin"
 
 
+async def upload_to_yandex(file_url: str, file_name: str) -> str:
+    token = os.environ.get("YANDEX_TOKEN")
+    if not token:
+        raise ValueError("Переменная YANDEX_TOKEN не задана на Render.")
+    
+    headers = {"Authorization": f"OAuth {token}"}
+    async with httpx.AsyncClient() as client:
+        # Запрашиваем URL для загрузки
+        resp = await client.get(
+            "https://cloud-api.yandex.net/v1/disk/resources/upload",
+            params={"path": f"/Заказы/{file_name}", "overwrite": "true"},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        upload_url = resp.json()["href"]
+
+        # Скачиваем файл из Telegram и шлем в Яндекс
+        file_resp = await client.get(file_url)
+        file_resp.raise_for_status()
+        await client.put(upload_url, content=file_resp.content)
+
+        # Публикуем файл, чтобы получить постоянную ссылку
+        pub_resp = await client.put(
+            "https://cloud-api.yandex.net/v1/disk/resources/publish",
+            params={"path": f"/Заказы/{file_name}"},
+            headers=headers,
+        )
+        pub_resp.raise_for_status()
+
+        # Забираем метаданные с публичной ссылкой
+        meta_resp = await client.get(
+            "https://cloud-api.yandex.net/v1/disk/resources",
+            params={"path": f"/Заказы/{file_name}"},
+            headers=headers,
+        )
+        meta_resp.raise_for_status()
+        return meta_resp.json()["public_url"]
+
+
 def start_health_server() -> None:
     port_raw = (os.getenv("PORT") or "").strip()
     if not port_raw:
@@ -100,7 +140,7 @@ def init_db() -> None:
                 service TEXT NOT NULL,
                 title TEXT NOT NULL,
                 description TEXT NOT NULL,
-                photo_file_id TEXT,
+                photo_url TEXT,
                 contact TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'new',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -265,7 +305,8 @@ async def order_description(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def order_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["photo_file_id"] = update.message.photo[-1].file_id
+    file_id = update.message.photo[-1].file_id
+    context.user_data["photo_file_id"] = file_id
     await update.message.reply_text(
         "Укажи контакт для связи (телефон или @username):",
         reply_markup=ReplyKeyboardRemove(),
@@ -301,11 +342,24 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     description = context.user_data["description"]
     photo_file_id = context.user_data.get("photo_file_id")
 
+    public_photo_url = None
+    if photo_file_id:
+        status_msg = await update.message.reply_text("Загружаю фото на Яндекс.Диск...")
+        try:
+            bot_file = await context.bot.get_file(photo_file_id)
+            file_name = f"order_{order_id}_{user.id}.jpg"
+            public_photo_url = await upload_to_yandex(bot_file.file_path, file_name)
+        except Exception as exc:
+            logger.error("Ошибка загрузки на Я.Диск: %s", exc)
+            await status_msg.edit_text("Не удалось сохранить фото в облако, но заявку принимаем.")
+        else:
+            await status_msg.delete()
+
     with get_db() as conn:
         conn.execute(
             """
             INSERT INTO orders (
-                order_id, user_id, username, service, title, description, photo_file_id, contact
+                order_id, user_id, username, service, title, description, photo_url, contact
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -315,38 +369,36 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
                 service,
                 title,
                 description,
-                photo_file_id,
+                public_photo_url,
                 contact,
             ),
         )
 
     username = f"@{user.username}" if user.username else "—"
-    text = (
-        f"Новая заявка #{order_id}\n"
-        f"Услуга: {service}\n"
-        f"Товар: {title}\n"
-        f"Описание: {description}\n"
-        f"Контакт: {contact}\n"
-        f"ID клиента: {user.id}\n"
-        f"Аккаунт: {username}"
-    )
+    text_lines = [
+        f"Новая заявка #{order_id}",
+        f"Услуга: {service}",
+        f"Товар: {title}",
+        f"Описание: {description}",
+        f"Контакт: {contact}",
+        f"ID клиента: {user.id}",
+        f"Аккаунт: {username}",
+    ]
+    if public_photo_url:
+        text_lines.append(f"\nФото с диска: {public_photo_url}")
+
+    text = "\n".join(text_lines)
     kb = admin_order_kb(order_id)
 
     admin_delivered = True
     try:
-        if photo_file_id:
-            await context.bot.send_photo(
-                chat_id=admin_chat_id,
-                photo=photo_file_id,
-                caption=text[:1024],
-                reply_markup=kb,
-            )
-        else:
-            await context.bot.send_message(
-                chat_id=admin_chat_id,
-                text=text,
-                reply_markup=kb,
-            )
+        # Если фото успешно ушло в облако, шлем клиенту/админу ссылку, если остался file_id - можно шлеть его
+        # В данном варианте отправляем текст со ссылкой на фото
+        await context.bot.send_message(
+            chat_id=admin_chat_id,
+            text=text[:4096],
+            reply_markup=kb,
+        )
     except TelegramError as exc:
         admin_delivered = False
         logger.error("Не удалось доставить заявку #%s в ADMIN_CHAT_ID=%s: %s", order_id, admin_chat_id, exc)
@@ -388,11 +440,8 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
 
     suffix = f"\n\nСтатус: {status_label}"
     try:
-        if query.message.photo:
-            base = (query.message.caption or "")[: 1024 - len(suffix)]
-            await query.edit_message_caption(caption=base + suffix)
-        else:
-            await query.edit_message_text(text=(query.message.text or "") + suffix)
+        if query.message.text:
+            await query.edit_message_text(text=query.message.text + suffix)
     except TelegramError as exc:
         logger.warning("Не удалось обновить карточку: %s", exc)
 
