@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import sqlite3
@@ -14,6 +15,7 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -34,6 +36,12 @@ DB_PATH = (os.getenv("DB_PATH") or "orders.db").strip() or "orders.db"
 
 SERVICE, TITLE, DESCRIPTION, PHOTO, CONTACT = range(5)
 
+SERVICES_CATALOG = [
+    ("Авито — 990 ₽", "Оформление и продающий текст для объявления на Авито."),
+    ("Карточки товаров", "Визуал и структура карточек для маркетплейсов."),
+    ("Визуал / фото", "Обработка и подготовка фотографий товара."),
+]
+
 
 def get_bot_token() -> str:
     for name in ("TELEGRAM_BOT_TOKEN", "BOT_TOKEN"):
@@ -49,6 +57,14 @@ def get_admin_chat_id() -> int:
         if raw:
             return int(raw)
     raise RuntimeError("Не задан ADMIN_CHAT_ID (или ADMIN_ID) в Environment.")
+
+
+def get_manager_contact() -> str:
+    for name in ("MANAGER_CONTACT", "MANAGER_USERNAME"):
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value
+    return "@Samohin"
 
 
 def start_health_server() -> None:
@@ -107,7 +123,10 @@ def get_db():
 
 def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[KeyboardButton("Оформить заказ")]],
+        [
+            [KeyboardButton("Каталог услуг"), KeyboardButton("Оформить заказ")],
+            [KeyboardButton("Мои заказы"), KeyboardButton("Связаться с менеджером")],
+        ],
         resize_keyboard=True,
     )
 
@@ -115,7 +134,7 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
 def services_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
-            [KeyboardButton("Авито"), KeyboardButton("Карточки товаров")],
+            [KeyboardButton("Авито — 990 ₽"), KeyboardButton("Карточки товаров")],
             [KeyboardButton("Визуал / фото"), KeyboardButton("Отмена")],
         ],
         resize_keyboard=True,
@@ -143,7 +162,7 @@ def admin_order_kb(order_id: str) -> InlineKeyboardMarkup:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
     await update.message.reply_text(
-        "Привет. Нажми «Оформить заказ», чтобы отправить заявку.",
+        "Привет. Выбери раздел в меню ниже.",
         reply_markup=main_menu_kb(),
     )
     return ConversationHandler.END
@@ -153,6 +172,52 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
     await update.message.reply_text("Заявка отменена.", reply_markup=main_menu_kb())
     return ConversationHandler.END
+
+
+async def show_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lines = ["Каталог услуг:"]
+    for name, desc in SERVICES_CATALOG:
+        lines.append(f"• {name} — {desc}")
+    await update.message.reply_text("\n".join(lines), reply_markup=main_menu_kb())
+
+
+async def show_my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    status_map = {
+        "new": "Новый",
+        "in_progress": "В работе",
+        "rejected": "Отклонён",
+    }
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT order_id, service, title, status
+            FROM orders
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT 10
+            """,
+            (user_id,),
+        ).fetchall()
+
+    if not rows:
+        await update.message.reply_text("У тебя пока нет заявок.", reply_markup=main_menu_kb())
+        return
+
+    lines = [
+        f"#{r['order_id']} — {r['service']} | {r['title']} | Статус: {status_map.get(r['status'], r['status'])}"
+        for r in rows
+    ]
+    await update.message.reply_text("\n".join(lines), reply_markup=main_menu_kb())
+
+
+async def contact_manager(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    manager = get_manager_contact()
+    handle = manager if manager.startswith("@") else f"@{manager}"
+    await update.message.reply_text(
+        f"Связаться с менеджером: {handle}",
+        reply_markup=main_menu_kb(),
+    )
 
 
 async def order_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -170,7 +235,7 @@ async def order_service(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         return SERVICE
     context.user_data["service"] = service
     await update.message.reply_text(
-        "Напиши заголовок заказа:",
+        "Напиши заголовок заказа (например, название товара):",
         reply_markup=ReplyKeyboardRemove(),
     )
     return TITLE
@@ -257,34 +322,42 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     username = f"@{user.username}" if user.username else "—"
     text = (
-        f"Заявка #{order_id}\n"
+        f"Новая заявка #{order_id}\n"
         f"Услуга: {service}\n"
-        f"Заголовок: {title}\n"
+        f"Товар: {title}\n"
         f"Описание: {description}\n"
         f"Контакт: {contact}\n"
-        f"Клиент: {username} (ID: {user.id})"
+        f"ID клиента: {user.id}\n"
+        f"Аккаунт: {username}"
     )
     kb = admin_order_kb(order_id)
 
-    if photo_file_id:
-        await context.bot.send_photo(
-            chat_id=admin_chat_id,
-            photo=photo_file_id,
-            caption=text[:1024],
-            reply_markup=kb,
-        )
-    else:
-        await context.bot.send_message(
-            chat_id=admin_chat_id,
-            text=text,
-            reply_markup=kb,
-        )
+    admin_delivered = True
+    try:
+        if photo_file_id:
+            await context.bot.send_photo(
+                chat_id=admin_chat_id,
+                photo=photo_file_id,
+                caption=text[:1024],
+                reply_markup=kb,
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=admin_chat_id,
+                text=text,
+                reply_markup=kb,
+            )
+    except TelegramError as exc:
+        admin_delivered = False
+        logger.error("Не удалось доставить заявку #%s в ADMIN_CHAT_ID=%s: %s", order_id, admin_chat_id, exc)
 
     context.user_data.clear()
-    await update.message.reply_text(
-        f"Заявка #{order_id} принята. Скоро свяжемся.",
-        reply_markup=main_menu_kb(),
+    reply = (
+        f"Заявка #{order_id} принята. Скоро свяжемся."
+        if admin_delivered
+        else f"Заявка #{order_id} сохранена, но отправка менеджеру не прошла. Проверь ADMIN_CHAT_ID."
     )
+    await update.message.reply_text(reply, reply_markup=main_menu_kb())
     return ConversationHandler.END
 
 
@@ -320,7 +393,7 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
             await query.edit_message_caption(caption=base + suffix)
         else:
             await query.edit_message_text(text=(query.message.text or "") + suffix)
-    except Exception as exc:
+    except TelegramError as exc:
         logger.warning("Не удалось обновить карточку: %s", exc)
 
     client_text = (
@@ -330,15 +403,18 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
     )
     try:
         await context.bot.send_message(chat_id=client_user_id, text=client_text)
-    except Exception as exc:
+    except TelegramError as exc:
         logger.warning("Не удалось уведомить клиента %s: %s", client_user_id, exc)
 
 
 def main() -> None:
     token = get_bot_token()
-    get_admin_chat_id()
+    admin_chat_id = get_admin_chat_id()
     init_db()
     start_health_server()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
     app = Application.builder().token(token).build()
 
@@ -364,9 +440,12 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(conv)
+    app.add_handler(MessageHandler(filters.Regex("^Каталог услуг$"), show_catalog))
+    app.add_handler(MessageHandler(filters.Regex("^Мои заказы$"), show_my_orders))
+    app.add_handler(MessageHandler(filters.Regex("^Связаться с менеджером$"), contact_manager))
     app.add_handler(CallbackQueryHandler(admin_order_decision, pattern=r"^order_(ok|no):"))
 
-    logger.info("Запуск бота...")
+    logger.info("Запуск бота (ADMIN_CHAT_ID=%s)...", admin_chat_id)
     app.run_polling(drop_pending_updates=True)
 
 
