@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -34,6 +35,7 @@ logging.basicConfig(
 logger = logging.getLogger("smart_visual_bot")
 
 DB_PATH = (os.getenv("DB_PATH") or "orders.db").strip() or "orders.db"
+YANDEX_API = "https://cloud-api.yandex.net/v1/disk"
 
 SERVICE, TITLE, DESCRIPTION, PHOTO, CONTACT = range(5)
 
@@ -68,43 +70,140 @@ def get_manager_contact() -> str:
     return "@Samohin"
 
 
+def get_payment_url() -> str:
+    for name in ("PAYMENT_URL", "BANK_PAYMENT_URL"):
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def get_yandex_folder() -> str:
+    raw = (os.getenv("YANDEX_FOLDER") or "/Заказы").strip()
+    return "/" + raw.strip("/")
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
+    return cleaned or "file.jpg"
+
+
+async def ensure_yandex_folder(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    folder: str,
+) -> None:
+    parts = [p for p in folder.split("/") if p]
+    current = ""
+    for part in parts:
+        current = f"{current}/{part}"
+        resp = await client.put(
+            f"{YANDEX_API}/resources",
+            headers=headers,
+            params={"path": current},
+        )
+        if resp.status_code in (200, 201):
+            logger.info("Я.Диск: создана папка %s", current)
+        elif resp.status_code == 409:
+            continue
+        else:
+            logger.error(
+                "Я.Диск: ошибка создания папки %s (HTTP %s): %s",
+                current,
+                resp.status_code,
+                resp.text[:500],
+            )
+            resp.raise_for_status()
+
+
 async def upload_to_yandex(file_url: str, file_name: str) -> str:
-    token = os.environ.get("YANDEX_TOKEN")
+    token = (os.environ.get("YANDEX_TOKEN") or "").strip()
     if not token:
         raise ValueError("Переменная YANDEX_TOKEN не задана на Render.")
-    
+
+    folder = get_yandex_folder()
+    safe_name = _safe_filename(file_name)
+    remote_path = f"{folder}/{safe_name}"
     headers = {"Authorization": f"OAuth {token}"}
-    async with httpx.AsyncClient() as client:
-        # Запрашиваем URL для загрузки
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        # 1. Гарантируем наличие папки
+        await ensure_yandex_folder(client, headers, folder)
+
+        # 2. Запрашиваем URL для загрузки
         resp = await client.get(
-            "https://cloud-api.yandex.net/v1/disk/resources/upload",
-            params={"path": f"/Заказы/{file_name}", "overwrite": "true"},
+            f"{YANDEX_API}/resources/upload",
+            params={"path": remote_path, "overwrite": "true"},
             headers=headers,
         )
-        resp.raise_for_status()
-        upload_url = resp.json()["href"]
+        if resp.status_code >= 400:
+            logger.error(
+                "Я.Диск: ошибка получения upload URL для %s (HTTP %s): %s",
+                remote_path,
+                resp.status_code,
+                resp.text[:500],
+            )
+            resp.raise_for_status()
+        upload_url = resp.json().get("href")
+        if not upload_url:
+            raise RuntimeError(f"Я.Диск: нет href в ответе upload для {remote_path}")
 
-        # Скачиваем файл из Telegram и шлем в Яндекс
+        # 3. Скачиваем файл из Telegram и шлём в Яндекс
         file_resp = await client.get(file_url)
-        file_resp.raise_for_status()
-        await client.put(upload_url, content=file_resp.content)
+        if file_resp.status_code >= 400:
+            logger.error(
+                "Telegram: ошибка скачивания файла %s (HTTP %s)",
+                file_url,
+                file_resp.status_code,
+            )
+            file_resp.raise_for_status()
 
-        # Публикуем файл, чтобы получить постоянную ссылку
+        put_resp = await client.put(upload_url, content=file_resp.content)
+        if put_resp.status_code >= 400:
+            logger.error(
+                "Я.Диск: ошибка загрузки файла %s (HTTP %s): %s",
+                remote_path,
+                put_resp.status_code,
+                put_resp.text[:500],
+            )
+            put_resp.raise_for_status()
+
+        # 4. Публикуем файл, чтобы получить постоянную ссылку
         pub_resp = await client.put(
-            "https://cloud-api.yandex.net/v1/disk/resources/publish",
-            params={"path": f"/Заказы/{file_name}"},
+            f"{YANDEX_API}/resources/publish",
+            params={"path": remote_path},
             headers=headers,
         )
-        pub_resp.raise_for_status()
+        if pub_resp.status_code >= 400:
+            logger.error(
+                "Я.Диск: ошибка публикации %s (HTTP %s): %s",
+                remote_path,
+                pub_resp.status_code,
+                pub_resp.text[:500],
+            )
+            pub_resp.raise_for_status()
 
-        # Забираем метаданные с публичной ссылкой
+        # 5. Забираем метаданные с публичной ссылкой
         meta_resp = await client.get(
-            "https://cloud-api.yandex.net/v1/disk/resources",
-            params={"path": f"/Заказы/{file_name}"},
+            f"{YANDEX_API}/resources",
+            params={"path": remote_path},
             headers=headers,
         )
-        meta_resp.raise_for_status()
-        return meta_resp.json()["public_url"]
+        if meta_resp.status_code >= 400:
+            logger.error(
+                "Я.Диск: ошибка чтения метаданных %s (HTTP %s): %s",
+                remote_path,
+                meta_resp.status_code,
+                meta_resp.text[:500],
+            )
+            meta_resp.raise_for_status()
+
+        public_url = meta_resp.json().get("public_url")
+        if not public_url:
+            raise RuntimeError(f"Я.Диск: не получен public_url для {remote_path}")
+
+        logger.info("Я.Диск: файл загружен %s -> %s", remote_path, public_url)
+        return public_url
 
 
 def start_health_server() -> None:
@@ -196,6 +295,14 @@ def admin_order_kb(order_id: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("Отклонить", callback_data=f"order_no:{order_id}"),
             ]
         ]
+    )
+
+
+def payment_kb(payment_url: str) -> InlineKeyboardMarkup | None:
+    if not payment_url:
+        return None
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Перейти к оплате", url=payment_url)]]
     )
 
 
@@ -350,7 +457,7 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             file_name = f"order_{order_id}_{user.id}.jpg"
             public_photo_url = await upload_to_yandex(bot_file.file_path, file_name)
         except Exception as exc:
-            logger.error("Ошибка загрузки на Я.Диск: %s", exc)
+            logger.error("Ошибка загрузки на Я.Диск для заявки #%s: %s", order_id, exc)
             await status_msg.edit_text("Не удалось сохранить фото в облако, но заявку принимаем.")
         else:
             await status_msg.delete()
@@ -392,8 +499,6 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     admin_delivered = True
     try:
-        # Если фото успешно ушло в облако, шлем клиенту/админу ссылку, если остался file_id - можно шлеть его
-        # В данном варианте отправляем текст со ссылкой на фото
         await context.bot.send_message(
             chat_id=admin_chat_id,
             text=text[:4096],
@@ -404,12 +509,25 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         logger.error("Не удалось доставить заявку #%s в ADMIN_CHAT_ID=%s: %s", order_id, admin_chat_id, exc)
 
     context.user_data.clear()
-    reply = (
-        f"Заявка #{order_id} принята. Скоро свяжемся."
-        if admin_delivered
-        else f"Заявка #{order_id} сохранена, но отправка менеджеру не прошла. Проверь ADMIN_CHAT_ID."
-    )
+    payment_url = get_payment_url()
+    pay_kb = payment_kb(payment_url)
+
+    if admin_delivered:
+        reply = f"Заявка #{order_id} принята. Скоро свяжемся."
+        if pay_kb:
+            reply += f"\n\nОплатить заказ можно по ссылке: {payment_url}"
+    else:
+        reply = (
+            f"Заявка #{order_id} сохранена, но отправка менеджеру не прошла. "
+            "Проверь ADMIN_CHAT_ID."
+        )
+
     await update.message.reply_text(reply, reply_markup=main_menu_kb())
+    if admin_delivered and pay_kb:
+        await update.message.reply_text(
+            "Кнопка для перехода к оплате:",
+            reply_markup=pay_kb,
+        )
     return ConversationHandler.END
 
 
@@ -450,8 +568,13 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
         if action == "order_ok"
         else f"К сожалению, заявка #{order_id} отклонена."
     )
+    pay_kb = payment_kb(get_payment_url()) if action == "order_ok" else None
     try:
-        await context.bot.send_message(chat_id=client_user_id, text=client_text)
+        await context.bot.send_message(
+            chat_id=client_user_id,
+            text=client_text,
+            reply_markup=pay_kb,
+        )
     except TelegramError as exc:
         logger.warning("Не удалось уведомить клиента %s: %s", client_user_id, exc)
 
