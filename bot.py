@@ -83,6 +83,13 @@ def get_yandex_folder() -> str:
     return "/" + raw.strip("/")
 
 
+def get_openai_config() -> tuple[str, str, str]:
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    base_url = (os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip().rstrip("/")
+    model = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
+    return api_key, base_url, model
+
+
 def _safe_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
     return cleaned or "file.jpg"
@@ -127,10 +134,8 @@ async def upload_to_yandex(file_url: str, file_name: str) -> str:
     headers = {"Authorization": f"OAuth {token}"}
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # 1. Гарантируем наличие папки
         await ensure_yandex_folder(client, headers, folder)
 
-        # 2. Запрашиваем URL для загрузки
         resp = await client.get(
             f"{YANDEX_API}/resources/upload",
             params={"path": remote_path, "overwrite": "true"},
@@ -148,7 +153,6 @@ async def upload_to_yandex(file_url: str, file_name: str) -> str:
         if not upload_url:
             raise RuntimeError(f"Я.Диск: нет href в ответе upload для {remote_path}")
 
-        # 3. Скачиваем файл из Telegram и шлём в Яндекс
         file_resp = await client.get(file_url)
         if file_resp.status_code >= 400:
             logger.error(
@@ -168,7 +172,6 @@ async def upload_to_yandex(file_url: str, file_name: str) -> str:
             )
             put_resp.raise_for_status()
 
-        # 4. Публикуем файл, чтобы получить постоянную ссылку
         pub_resp = await client.put(
             f"{YANDEX_API}/resources/publish",
             params={"path": remote_path},
@@ -183,7 +186,6 @@ async def upload_to_yandex(file_url: str, file_name: str) -> str:
             )
             pub_resp.raise_for_status()
 
-        # 5. Забираем метаданные с публичной ссылкой
         meta_resp = await client.get(
             f"{YANDEX_API}/resources",
             params={"path": remote_path},
@@ -204,6 +206,77 @@ async def upload_to_yandex(file_url: str, file_name: str) -> str:
 
         logger.info("Я.Диск: файл загружен %s -> %s", remote_path, public_url)
         return public_url
+
+
+async def generate_ai_draft(order: dict, feedback: str | None = None) -> str:
+    api_key, base_url, model = get_openai_config()
+    if not api_key:
+        raise RuntimeError("Не задан OPENAI_API_KEY в Environment.")
+
+    photo_line = order.get("photo_url") or "нет"
+    feedback_block = (
+        f"\nКомментарий заказчика/админа на доработку: {feedback}"
+        if feedback
+        else ""
+    )
+
+    system_prompt = (
+        "Ты старший копирайтер, маркетолог и продюсер визуала для e-commerce и Авито. "
+        "По заявке клиента подготовь готовый пакет на русском языке без воды:\n"
+        "1. Заголовок и продающий текст объявления/поста\n"
+        "2. Описание товара/услуги (выгоды, характеристики, закрытие возражений)\n"
+        "3. Структура карточки (блоки слайдов/экранов 1..5 с короткими текстами)\n"
+        "4. ТЗ на визуал/фото (свет, ракурс, фон, акценты)"
+    )
+
+    user_prompt = (
+        f"Заявка #{order['order_id']}\n"
+        f"Услуга: {order['service']}\n"
+        f"Товар/тема: {order['title']}\n"
+        f"Описание от клиента: {order['description']}\n"
+        f"Фото (Я.Диск): {photo_line}"
+        f"{feedback_block}"
+    )
+
+    payload = {
+        "model": model,
+        "temperature": 0.7,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(
+            f"{base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+        if resp.status_code >= 400:
+            logger.error(
+                "ИИ: ошибка генерации для заявки #%s (HTTP %s): %s",
+                order["order_id"],
+                resp.status_code,
+                resp.text[:500],
+            )
+            resp.raise_for_status()
+
+        data = resp.json()
+        choices = data.get("choices") or []
+        content = (
+            ((choices[0].get("message") or {}).get("content") or "").strip()
+            if choices
+            else ""
+        )
+        if not content:
+            raise RuntimeError("ИИ вернул пустой ответ.")
+        return content
 
 
 def start_health_server() -> None:
@@ -242,10 +315,23 @@ def init_db() -> None:
                 photo_url TEXT,
                 contact TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'new',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ai_draft TEXT,
+                ai_feedback TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(orders)").fetchall()
+        }
+        if "ai_draft" not in cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN ai_draft TEXT")
+        if "ai_feedback" not in cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN ai_feedback TEXT")
+        if "updated_at" not in cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN updated_at TIMESTAMP")
         conn.commit()
 
 
@@ -287,13 +373,16 @@ def photo_kb() -> ReplyKeyboardMarkup:
     )
 
 
-def admin_order_kb(order_id: str) -> InlineKeyboardMarkup:
+def admin_review_kb(order_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("В работу", callback_data=f"order_ok:{order_id}"),
-                InlineKeyboardButton("Отклонить", callback_data=f"order_no:{order_id}"),
-            ]
+                InlineKeyboardButton("Одобрить и отправить", callback_data=f"ai_send:{order_id}"),
+                InlineKeyboardButton("На доработку", callback_data=f"ai_retry:{order_id}"),
+            ],
+            [
+                InlineKeyboardButton("Отклонить", callback_data=f"ai_reject:{order_id}"),
+            ],
         ]
     )
 
@@ -304,6 +393,76 @@ def payment_kb(payment_url: str) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton("Перейти к оплате", url=payment_url)]]
     )
+
+
+async def send_review_card(
+    context: ContextTypes.DEFAULT_TYPE,
+    admin_chat_id: int,
+    order: dict,
+    draft_text: str,
+) -> None:
+    photo_line = order.get("photo_url") or "—"
+    header = (
+        f"ИИ подготовил черновик по заявке #{order['order_id']}\n"
+        f"Услуга: {order['service']}\n"
+        f"Товар: {order['title']}\n"
+        f"Описание: {order['description']}\n"
+        f"Контакт: {order['contact']}\n"
+        f"Фото с диска: {photo_line}\n\n"
+        f"--- ЧЕРНОВИК ---\n{draft_text}"
+    )
+    await context.bot.send_message(
+        chat_id=admin_chat_id,
+        text=header[:4096],
+        reply_markup=admin_review_kb(order["order_id"]),
+    )
+
+
+async def run_ai_pipeline(
+    context: ContextTypes.DEFAULT_TYPE,
+    order_id: str,
+    feedback: str | None = None,
+) -> None:
+    admin_chat_id = get_admin_chat_id()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if not row:
+            return
+        conn.execute(
+            "UPDATE orders SET status = 'ai_processing', ai_feedback = ?, updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
+            (feedback, order_id),
+        )
+        order = dict(row)
+
+    try:
+        draft = await generate_ai_draft(order, feedback=feedback)
+    except Exception as exc:
+        logger.error("Пайплайн ИИ упал для заявки #%s: %s", order_id, exc)
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE orders SET status = 'review_required', updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
+                (order_id,),
+            )
+        await context.bot.send_message(
+            chat_id=admin_chat_id,
+            text=(
+                f"Заявка #{order_id}: ИИ не смог сгенерировать черновик ({exc}). "
+                "Можно нажать «На доработку» для повтора или «Отклонить»."
+            ),
+            reply_markup=admin_review_kb(order_id),
+        )
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE orders SET status = 'review_required', ai_draft = ?, updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
+            (draft, order_id),
+        )
+
+    await send_review_card(context, admin_chat_id, order, draft)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -317,7 +476,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
-    await update.message.reply_text("Заявка отменена.", reply_markup=main_menu_kb())
+    context.bot_data.pop("awaiting_feedback_order_id", None)
+    await update.message.reply_text("Действие отменено.", reply_markup=main_menu_kb())
     return ConversationHandler.END
 
 
@@ -332,7 +492,9 @@ async def show_my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     status_map = {
         "new": "Новый",
-        "in_progress": "В работе",
+        "ai_processing": "ИИ разрабатывает",
+        "review_required": "На проверке",
+        "done": "Готово",
         "rejected": "Отклонён",
     }
     with get_db() as conn:
@@ -466,8 +628,8 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         conn.execute(
             """
             INSERT INTO orders (
-                order_id, user_id, username, service, title, description, photo_url, contact
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                order_id, user_id, username, service, title, description, photo_url, contact, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ai_processing')
             """,
             (
                 order_id,
@@ -483,7 +645,7 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     username = f"@{user.username}" if user.username else "—"
     text_lines = [
-        f"Новая заявка #{order_id}",
+        f"Новая заявка #{order_id} — ИИ взял в работу",
         f"Услуга: {service}",
         f"Товар: {title}",
         f"Описание: {description}",
@@ -494,15 +656,11 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     if public_photo_url:
         text_lines.append(f"\nФото с диска: {public_photo_url}")
 
-    text = "\n".join(text_lines)
-    kb = admin_order_kb(order_id)
-
     admin_delivered = True
     try:
         await context.bot.send_message(
             chat_id=admin_chat_id,
-            text=text[:4096],
-            reply_markup=kb,
+            text="\n".join(text_lines)[:4096],
         )
     except TelegramError as exc:
         admin_delivered = False
@@ -513,7 +671,10 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     pay_kb = payment_kb(payment_url)
 
     if admin_delivered:
-        reply = f"Заявка #{order_id} принята. Скоро свяжемся."
+        reply = (
+            f"Заявка #{order_id} принята. ИИ уже готовит текст, карточку и описание, "
+            "после проверки пришлём результат."
+        )
         if pay_kb:
             reply += f"\n\nОплатить заказ можно по ссылке: {payment_url}"
     else:
@@ -528,10 +689,12 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             "Кнопка для перехода к оплате:",
             reply_markup=pay_kb,
         )
+
+    asyncio.create_task(run_ai_pipeline(context, order_id))
     return ConversationHandler.END
 
 
-async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def admin_ai_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
 
@@ -540,43 +703,73 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     action, order_id = query.data.split(":", 1)
-    new_status = "in_progress" if action == "order_ok" else "rejected"
-    status_label = "В работе" if action == "order_ok" else "Отклонена"
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT user_id FROM orders WHERE order_id = ?",
+            "SELECT user_id, ai_draft FROM orders WHERE order_id = ?",
             (order_id,),
         ).fetchone()
         if not row:
             return
-        conn.execute(
-            "UPDATE orders SET status = ? WHERE order_id = ?",
-            (new_status, order_id),
-        )
         client_user_id = row["user_id"]
+        draft = row["ai_draft"] or ""
 
-    suffix = f"\n\nСтатус: {status_label}"
-    try:
-        if query.message.text:
-            await query.edit_message_text(text=query.message.text + suffix)
-    except TelegramError as exc:
-        logger.warning("Не удалось обновить карточку: %s", exc)
-
-    client_text = (
-        f"По заявке #{order_id} статус обновлён: {status_label}."
-        if action == "order_ok"
-        else f"К сожалению, заявка #{order_id} отклонена."
-    )
-    pay_kb = payment_kb(get_payment_url()) if action == "order_ok" else None
-    try:
-        await context.bot.send_message(
-            chat_id=client_user_id,
-            text=client_text,
-            reply_markup=pay_kb,
+    if action == "ai_retry":
+        context.bot_data["awaiting_feedback_order_id"] = order_id
+        await query.message.reply_text(
+            f"Напиши комментарий для доработки заявки #{order_id} (или /cancel для отмены):"
         )
-    except TelegramError as exc:
-        logger.warning("Не удалось уведомить клиента %s: %s", client_user_id, exc)
+        return
+
+    if action == "ai_reject":
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE orders SET status = 'rejected', updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
+                (order_id,),
+            )
+        try:
+            await query.edit_message_text(text=(query.message.text or "") + "\n\nСтатус: Отклонена")
+        except TelegramError as exc:
+            logger.warning("Не удалось обновить карточку: %s", exc)
+        try:
+            await context.bot.send_message(
+                chat_id=client_user_id,
+                text=f"К сожалению, заявка #{order_id} отклонена.",
+            )
+        except TelegramError as exc:
+            logger.warning("Не удалось уведомить клиента %s: %s", client_user_id, exc)
+        return
+
+    if action == "ai_send":
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE orders SET status = 'done', updated_at = CURRENT_TIMESTAMP WHERE order_id = ?",
+                (order_id,),
+            )
+        try:
+            await query.edit_message_text(text=(query.message.text or "") + "\n\nСтатус: Отправлено клиенту")
+        except TelegramError as exc:
+            logger.warning("Не удалось обновить карточку: %s", exc)
+        try:
+            await context.bot.send_message(
+                chat_id=client_user_id,
+                text=f"Готовый результат по заявке #{order_id}:\n\n{draft}"[:4096],
+            )
+        except TelegramError as exc:
+            logger.warning("Не удалось отправить результат клиенту %s: %s", client_user_id, exc)
+
+
+async def admin_feedback_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    admin_chat_id = get_admin_chat_id()
+    if update.effective_chat.id != admin_chat_id:
+        return
+    order_id = context.bot_data.pop("awaiting_feedback_order_id", None)
+    if not order_id:
+        return
+
+    feedback = (update.message.text or "").strip()
+    await update.message.reply_text(f"Передаю правки ИИ по заявке #{order_id}...")
+    asyncio.create_task(run_ai_pipeline(context, order_id, feedback=feedback))
 
 
 def main() -> None:
@@ -611,11 +804,18 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(conv)
     app.add_handler(MessageHandler(filters.Regex("^Каталог услуг$"), show_catalog))
     app.add_handler(MessageHandler(filters.Regex("^Мои заказы$"), show_my_orders))
     app.add_handler(MessageHandler(filters.Regex("^Связаться с менеджером$"), contact_manager))
-    app.add_handler(CallbackQueryHandler(admin_order_decision, pattern=r"^order_(ok|no):"))
+    app.add_handler(CallbackQueryHandler(admin_ai_decision, pattern=r"^ai_(send|retry|reject):"))
+    app.add_handler(
+        MessageHandler(
+            filters.Chat(chat_id=admin_chat_id) & filters.TEXT & ~filters.COMMAND,
+            admin_feedback_message,
+        )
+    )
 
     logger.info("Запуск бота (ADMIN_CHAT_ID=%s)...", admin_chat_id)
     app.run_polling(drop_pending_updates=True)
